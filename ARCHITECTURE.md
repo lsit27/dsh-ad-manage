@@ -6,11 +6,11 @@
 
 ## 1. 包形态（遵循 DSH Cordis 插件规范）
 
-包名：`@dsmarket/ad-ldap-domain-manager`（发布名），本地开发名 `@local/ad-ldap-domain-manager`。
+包名：`@dsmarket/dsh-ad-manage`（发布名），本地开发名 `dsh-ad-manage`。
 类型：ESM bundle，含 `dsh.bundle.patch`、`dsh.client`（platform=web）、Host 入口 `index.js`、Client 入口 `client.js`。
 
 ```
-ad-ldap-domain-manager/
+dsh-ad-manage/
 ├── package.json            # 清单 + dsh.bundle.patch + dsh.client + engines.dsh
 ├── plugin.json             # dsmarket 市场元信息清单（上架用，独立于 package.json）
 ├── cordis.patch.yml        # Loader 行插入：host 行 + client 行

@@ -75,16 +75,12 @@
         { key: 'name', titleKey: 'objects.col.name', render: function (r) { return r.name || r.displayName || ''; } },
         { key: 'enabled', titleKey: 'objects.col.gpoStatus', render: function (r) { return flag(r, 'enabled', true); } },
         { key: 'links', titleKey: 'objects.col.gpoLinks', render: function (r) {
-          // 选中 OU 时展示作用域：直接链接 / 继承自某 OU
-          if (r.scopeType === 'direct') return t('objects.scope.direct') + (r.enforced ? ' [强制]' : '');
-          if (r.scopeType === 'inherited') return t('objects.scope.inherited') + ' ' + ouOfDn(r.inheritedFrom || '');
-          var links = Array.isArray(r.gpoLinks) && r.gpoLinks.length ? r.gpoLinks : (Array.isArray(r.linkedOUs) ? r.linkedOUs.map(function (u) { return { ou: u }; }) : []);
+          // 兜底渲染（不依赖 t，模块级作用域安全）；组件内会用 gpoLinksCell 覆盖为带翻译的版本。
+          var links = Array.isArray(r.gpoLinks) && r.gpoLinks.length
+            ? r.gpoLinks
+            : (Array.isArray(r.linkedOUs) ? r.linkedOUs.map(function (u) { return { ou: u }; }) : []);
           if (!links.length) return '—';
-          return links.map(function (l) {
-            var ou = l.ou || l;
-            var tag = l.enforced ? ' [强制]' : (l.inheritanceBlocked ? ' [阻止继承]' : '');
-            return ouOfDn(ou) + tag;
-          }).join('; ');
+          return links.map(function (l) { return ouOfDn(l.ou || l); }).join('; ');
         } },
         { key: 'description', titleKey: 'objects.col.description', render: function (r) { return r.description || ''; } }
       ],
@@ -163,7 +159,7 @@
     function loadTree() {
       setLoading(true);
       setError('');
-      call('domain-manager.directory.listOUs', { page: 1, pageSize: 1000 }).then(function (res) {
+      call('domain-manager.directory.listOUs', { page: 1, pageSize: 1000, domainId: props.domainId }).then(function (res) {
         setLoading(false);
         var items = res && res.data && Array.isArray(res.data.items) ? res.data.items : (Array.isArray(res && res.data) ? res.data : []);
         var tree = buildOUTree(items);
@@ -177,7 +173,8 @@
       });
     }
 
-    useEffect(function () { loadTree(); }, []);
+    // 切换活动域后必须重新加载 OU 树，否则树上枚举的是旧域的 OU。
+    useEffect(function () { setSelectedFn(null); setNodes([]); loadTree(); }, [props.domainId]);
 
     function onSelect(id, node) {
       setSelectedFn(id);
@@ -262,7 +259,14 @@
     var gpoOptions = gpoOptionsState[0];
     var setGpoOptions = gpoOptionsState[1];
 
+    var listSeqRef = React.useRef(0);
+    // 组成员列表是异步数据，必须走受控状态：dialog 对象的字段不会进入弹窗内的 form。
+    var groupMembersState = useState([]);
+    var groupMembers = groupMembersState[0];
+    var setGroupMembers = groupMembersState[1];
+
     function loadList() {
+      var seq = ++listSeqRef.current;
       setLoading(true);
       setError('');
       var q = {
@@ -274,17 +278,23 @@
         pageSize: 20
       };
       call(meta.list, q).then(function (res) {
+        // 丢弃过期响应：快速切换 OU/页签时，先发后到的旧请求不能覆盖新结果。
+        if (seq !== listSeqRef.current) return;
         setLoading(false);
         if (res && res.ok) {
           var data = res.data || {};
-          setRows(Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []));
-          setTotal(data.total != null ? data.total : (Array.isArray(data.items) ? data.items.length : 0));
+          var items = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
+          var realTotal = data.total != null ? data.total : items.length;
+          // 至少不低于当页条数，避免页码大于实际页数
+          setRows(items);
+          setTotal(Math.max(realTotal, items.length));
           setSelected([]);
         } else {
           var msg = res && res.error && res.error.message ? res.error.message : '';
           setError(C.fmt(t('objects.loadListError'), { message: msg }));
         }
       }).catch(function (err) {
+        if (seq !== listSeqRef.current) return;
         setLoading(false);
         setError(C.fmt(t('objects.loadListError'), { message: err && err.message ? err.message : '' }));
       });
@@ -390,16 +400,12 @@
     }
 
     function openGroups(row) {
+      setGroupMembers([]);
       setDialog({ kind: 'groups', row: row, membersText: '' });
       call('domain-manager.directory.listGroupMembers', { id: row.id || row.dn, domainId: domainId }).then(function (res) {
         var items = res && res.data && Array.isArray(res.data.items) ? res.data.items : (Array.isArray(res && res.data) ? res.data : []);
-        setDialog(function (prev) {
-          if (!prev || prev.kind !== 'groups') return prev;
-          return Object.assign({}, prev, {
-            members: items.map(function (m) { return (m && (m.dn || m.name || m.id)) || String(m); })
-          });
-        });
-      }).catch(function () { /* leave members empty */ });
+        setGroupMembers(items.map(function (m) { return (m && (m.dn || m.name || m.id)) || String(m); }));
+      }).catch(function () { /* 保持空列表 */ });
     }
 
     function openRename(row) {
@@ -412,7 +418,9 @@
     }
 
     function openUnbindGpo(row) {
-      var links = Array.isArray(row.links) ? row.links : (row.links ? String(row.links).split(',') : []);
+      var links = Array.isArray(row.gpoLinks) && row.gpoLinks.length
+        ? row.gpoLinks.map(function (l) { return (l && (l.ou || l)) || ''; }).filter(Boolean)
+        : (Array.isArray(row.linkedOUs) ? row.linkedOUs.slice() : []);
       setDialog({ kind: 'unbindGpo', row: row, links: links, danger: true });
     }
 
@@ -458,14 +466,37 @@
       return h('div', { className: 'dm-row-actions' }, acts);
     }
 
+    // GPO 链接/继承列的渲染必须在这里做：它需要组件作用域的 t()。
+    // 若放进模块级 TYPES，选中 OU 时调用 t 会抛 ReferenceError 导致整页白屏。
+    function gpoLinksCell(r) {
+      if (r.scopeType === 'direct') return t('objects.scope.direct') + (r.enforced ? ' [' + t('objects.enforced') + ']' : '');
+      if (r.scopeType === 'inherited') return t('objects.scope.inherited') + ' ' + ouOfDn(r.inheritedFrom || '');
+      var links = Array.isArray(r.gpoLinks) && r.gpoLinks.length
+        ? r.gpoLinks
+        : (Array.isArray(r.linkedOUs) ? r.linkedOUs.map(function (u) { return { ou: u }; }) : []);
+      if (!links.length) return '—';
+      return links.map(function (l) {
+        var ou = l.ou || l;
+        var tag = l.enforced ? ' [' + t('objects.enforced') + ']' : (l.inheritanceBlocked ? ' [' + t('objects.inheritanceBlocked') + ']' : '');
+        return ouOfDn(ou) + tag;
+      }).join('; ');
+    }
+
     var columns = meta.columns.map(function (col) {
       return {
         key: col.key,
         title: t(col.titleKey),
-        render: col.render
+        render: (typeKey === 'gpos' && col.key === 'links') ? gpoLinksCell : col.render
       };
     });
-    columns.push({ key: '__actions', title: t('common.actions'), render: actionsFor });
+    // 操作列拦冒泡：点行内按钮不应顺带切换该行的勾选状态
+    columns.push({
+      key: '__actions',
+      title: t('common.actions'),
+      render: function (r) {
+        return h('div', { className: 'dm-row-actions', onClick: C.stop(function () {}) }, actionsFor(r));
+      }
+    });
 
     // Dialog contents ----------------------------------------------------
     function renderDialog() {
@@ -480,6 +511,7 @@
         row: row, domainId: domainId, actor: props.actor,
         call: call,
         gpoOptions: gpoOptions,
+        groupMembers: groupMembers,
         selectedIds: selected,
         busy: busy,
         close: function () { setDialog(null); },
@@ -497,7 +529,7 @@
       ),
       h('div', { className: 'dm-objects-layout' },
         h('aside', { className: 'dm-objects-side' },
-          h(OUTree, { t: t, call: call, onSelect: onOUSelect })
+          h(OUTree, { t: t, call: call, onSelect: onOUSelect, domainId: domainId })
         ),
         h('main', { className: 'dm-objects-main' },
           h('div', { className: 'dm-toolbar' },
@@ -617,10 +649,13 @@
     var ouLoaded = ouLoadedState[0];
     var setOuLoaded = ouLoadedState[1];
 
+    var aliveRef = React.useRef(true);
+
     function ensureOuTree() {
       if (ouLoaded) return;
       setOuLoaded(true);
       props.call('domain-manager.directory.listOUs', { page: 1, pageSize: 1000 }).then(function (res) {
+        if (!aliveRef.current) return;
         var items = res && res.data && Array.isArray(res.data.items) ? res.data.items : [];
         var tree = buildOUTree(items);
         setOuNodes(tree);
@@ -629,6 +664,14 @@
         setOuExpanded(exp);
       }).catch(function () {});
     }
+
+    // OU 树是「移动 / 绑定 GPO」弹窗的附属数据，放到副作用里加载：
+    // 在 render 期间调用 setState 会触发 React 警告并在某些路径上反复重渲染。
+    useEffect(function () {
+      aliveRef.current = true;
+      if (kind === 'move' || kind === 'bindGpo') ensureOuTree();
+      return function () { aliveRef.current = false; };
+    }, [kind]);
 
     function set(key, value) {
       setForm(function (prev) {
@@ -788,7 +831,9 @@
         case 'batch': {
           var ids = props.selectedIds || [];
           var action = d.action;
-          var method = action === 'delete' ? 'domain-manager.directory.deleteUser' : 'domain-manager.directory.toggleUser';
+          var DEL = { users: 'deleteUser', computers: 'deleteComputer', groups: 'deleteGroup', ous: 'deleteOU', gpos: 'deleteGPO' };
+          var TOG = { users: 'toggleUser', computers: 'toggleComputer' };
+          var method = 'domain-manager.directory.' + (action === 'delete' ? (DEL[typeKey] || 'deleteUser') : (TOG[typeKey] || 'toggleUser'));
           props.submit(method, Object.assign(p, { ids: ids, action: action, enabled: false }), 'objects.operationOk');
           break;
         }
@@ -797,7 +842,7 @@
       }
     }
 
-    function ouDnFrom(row) { return row.ou || row.dn || ''; }
+    function ouDnFrom(row) { return row.ou || ''; }
     function splitLines(v) {
       return String(v || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
     }
@@ -862,7 +907,6 @@
         )
       );
     } else if (kind === 'move') {
-      ensureOuTree();
       body = h('div', null,
         h(C.Field, { id: 'dm-move-ou', label: t('objects.field.targetOU'), required: true },
           h('div', { className: 'dm-ou-picker' },
@@ -881,7 +925,7 @@
       );
     } else if (kind === 'groups') {
       body = h('div', null,
-        h(C.Notice, { tone: 'info' }, (form.members || []).join(', ') || t('common.empty')),
+        h(C.Notice, { tone: 'info' }, (props.groupMembers || []).join(', ') || t('common.empty')),
         h(C.Field, { id: 'dm-members', label: t('objects.field.members') },
           h(C.Textarea, { id: 'dm-members', value: form.membersText || '', rows: 6, onChange: function (v) { set('membersText', v); } })
         )
@@ -912,7 +956,6 @@
           )
         )
       );
-      ensureOuTree();
     } else if (kind === 'rename') {
       body = h(C.Field, { id: 'dm-newname', label: t('objects.field.newName'), required: true },
         h(C.Input, { id: 'dm-newname', value: form.newName || '', onChange: function (v) { set('newName', v); } })

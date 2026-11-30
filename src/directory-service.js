@@ -34,6 +34,39 @@ function first(v) { return Array.isArray(v) ? v[0] : v; }
 function s(v) { const x = first(v); return x === undefined || x === null ? '' : String(x); }
 function boolFromUac(v) { return (Number(first(v) || 0) & 2) === 0; }
 function enabledUac(enabled, computer) { return computer ? (enabled ? 4096 : 4098) : (enabled ? 512 : 514); }
+// RFC 4514 DN 值转义：与 filter 转义分开，避免 , + " < > ; = 等把 RDN 拆开
+// AD 不接受零长度属性值：清空属性必须 delete 整个属性，add 时带空串会报
+// invalidAttributeSyntax(21)/constraintViolation(19)。统一在这里剔除空值与空数组。
+function compactAttrs(o) {
+  const out = {};
+  for (const [k, v] of Object.entries(o || {})) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+// dc=futronics,dc=cn → futronics.cn（用于默认 UPN 后缀，避免写死 example.com）
+function domainSuffixOf(baseDN) {
+  const parts = String(baseDN || '').split(',').map(x => x.trim()).filter(x => /^dc=/i.test(x));
+  return parts.map(x => x.replace(/^dc=/i, '')).join('.').toLowerCase();
+}
+
+// AD groupType：安全组 + 作用域。Global=-2147483646, DomainLocal=-2147483644, Universal=-2147483640
+function groupTypeOf(scope) {
+  const map = { global: -2147483646, domainlocal: -2147483644, universal: -2147483640 };
+  return map[String(scope || 'global').toLowerCase().replace(/[^a-z]/g, '')] || -2147483646;
+}
+
+function escapeDN(v) {
+  return String(v == null ? '' : v)
+    .replace(/([\\,+"<>;#=])/g, '\\$1')
+    .replace(/^[ #]/, ch => '\\' + ch)
+    .replace(/[ ]$/, ch => '\\' + ch)
+    .replace(/\u0000/g, '\\00');
+}
 function escapeFilter(v) { return String(v).replace(/[\\*()\u0000]/g, ch => '\\' + ch.charCodeAt(0).toString(16).padStart(2, '0')); }
 function pick(row, extra = {}) {
   return {
@@ -163,7 +196,8 @@ function gpoView(g) {
   if (g.enabled !== undefined && g.enabled !== null) {
     enabled = !!g.enabled;
   } else if (flagsRaw !== undefined && flagsRaw !== '') {
-    enabled = (Number(flagsRaw) & 1) === 0;
+    // flags: 0=全部启用, 1=仅用户禁用, 2=仅计算机禁用, 3=全部禁用
+    enabled = (Number(flagsRaw) & 3) === 0;
   } else {
     enabled = true;
   }
@@ -195,7 +229,14 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
   function guard(actor, action) {
     const role = typeof actor === 'string' ? actor
       : ((actor && (actor.role || (Array.isArray(actor.roles) ? actor.roles[0] : null))) || 'viewer');
-    auth.assert(role, action);
+    try {
+      auth.assert(role, action);
+    } catch (e) {
+      // 把上下文挂到错误上，供 call() 的失败审计记录使用。
+      e.__actor = (actor && (actor.name || actor.id)) || role;
+      e.__action = action;
+      throw e;
+    }
     return role;
   }
   function write(ctx) {
@@ -211,6 +252,12 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
     try { return await handler(); }
     catch (err) {
       const code = (err && (err.code || err.codeName)) || 'UNKNOWN';
+      // 失败尝试同样要留痕（RBAC 拒绝、对象不存在、密码策略不通过等），
+      // 否则审计只能看到成功操作，无法用于事故复盘与合规核查。
+      write({
+        actor: (err && err.__actor) || 'unknown', action: (err && err.__action) || 'operation', target: err && err.__target,
+        result: 'failure', detail: { code, message: err && err.message ? String(err.message) : String(err) },
+      });
       return fail(code, err && err.message, err);
     }
   }
@@ -265,8 +312,12 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       } else throw err;
     }
     let rows = result.items;
+    // 真实总数必须来自 LDAP 分页结果；用 rows.length 会让 total 恒等于当页条数，
+    // 分页控件永远只有 1 页（400+ 用户的域看不到第 2 页）。
+    let total = result.total != null ? result.total : rows.length;
     if (q.filters && q.filters.enabled !== undefined && kind !== 'group') {
       rows = rows.filter(r => boolFromUac(attr(r, 'userAccountControl')) === !!q.filters.enabled);
+      total = rows.length;
     }
     // 选中 OU 时统一做子树过滤（dn 等于该 OU 或以 ",ou" 结尾）
     if (wantOu) {
@@ -275,9 +326,9 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         const dn = String(r.dn || '').toLowerCase();
         return dn === base || dn.endsWith(',' + base);
       });
+      total = rows.length;
     }
-    const total = rows.length;
-    if (needMemoryFilter) {
+    if (needMemoryFilter || wantOu || (q.filters && q.filters.enabled !== undefined && kind !== 'group')) {
       // 内存过滤后重新分页
       const page = Math.max(1, Number(q.page) || 1);
       const pageSize = Math.min(Math.max(1, Number(q.pageSize) || 20), 1000);
@@ -398,27 +449,33 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       return call(async () => {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const name = u.name || u.cn || u.username || u.sAMAccountName;
-        const dn = `cn=${escapeFilter(name)},${u.ouDn || u.ou || getBaseDN()}`;
-        await ldap.add(dn, {
+        const dn = `cn=${escapeDN(name)},${u.ouDn || u.ou || getBaseDN()}`;
+        const sam = u.username || u.sAMAccountName || name;
+        // 默认禁用（514）：AD 中没有密码的启用账号会被域策略拒绝或成为弱口令入口，
+        // 由「重置密码」成功后再启用。
+        const uac = u.enabled === true ? enabledUac(true, false) : enabledUac(false, false);
+        await ldap.add(dn, compactAttrs({
           objectClass: ['top', 'person', 'organizationalPerson', 'user'],
-          cn: name, sn: u.sn || name.slice(0, 1) || name,
-          givenName: u.givenName || name.slice(1) || name,
-          sAMAccountName: u.username || u.sAMAccountName || name,
-          userPrincipalName: u.upn || u.userPrincipalName || `${u.username || name}@example.com`,
+          cn: name,
+          sn: u.sn || name.slice(0, 1) || name,
+          givenName: u.givenName || '',
+          sAMAccountName: sam,
+          // UPN 后缀从 baseDN 推导，不能硬编码 example.com
+          userPrincipalName: u.upn || u.userPrincipalName || (domainSuffixOf(getBaseDN()) ? `${sam}@${domainSuffixOf(getBaseDN())}` : ''),
           displayName: u.displayName || name,
-          givenName: u.givenName || '', sn: u.sn || name.slice(0, 1) || name,
-          mail: u.email || u.mail || '', mobile: u.mobile || '',
-          // 工号/部门/职位等档案字段：按 AD 规则描述为 部门-工号-姓名
+          mail: u.email || u.mail || '',
+          mobile: u.mobile || '',
           employeeID: u.employeeID || u.employeeNumber || '',
           employeeNumber: u.employeeNumber || u.employeeID || '',
-          department: u.department || '', company: u.company || '',
-          title: u.title || '', telephoneNumber: u.telephoneNumber || '',
+          department: u.department || '',
+          company: u.company || '',
+          title: u.title || '',
+          telephoneNumber: u.telephoneNumber || '',
           physicalDeliveryOfficeName: u.physicalDeliveryOfficeName || '',
           manager: u.manager || '',
           description: u.description || '',
-          userAccountControl: String(enabledUac(u.enabled !== false, false)),
-          pwdLastSet: '0', lockoutTime: '0',
-        });
+          userAccountControl: String(uac),
+        }));
         const created = await ldap.findByField('user', 'sAMAccountName', u.username || u.sAMAccountName || name).catch(() => null);
         const view = { id: (created && created.id) || u.id || dn, dn, name, username: u.username || u.sAMAccountName || name, enabled: u.enabled !== false, locked: false };
         write({ actor, action: 'directory.createUser', target: dn, result: 'success', detail: view });
@@ -458,7 +515,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         if (!password || String(password).length < 8) return fail('PASSWORD_POLICY', '密码不符合域密码策略：至少 8 位。');
         const row = await findForWrite(id, 'user');
         await ldap.modifyPassword(writeDn(row), password, confirmToken);
-        write({ actor, action: 'directory.resetPassword', target: row.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.resetPassword', target: row.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, changed: true });
       });
     },
@@ -467,7 +524,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const row = await findForWrite(id, 'user');
         await ldap.changeState(writeDn(row), !!enabled);
-        write({ actor, action: 'directory.toggleUser', target: row.dn, result: 'success', detail: { id, enabled: !!enabled } });
+        write({ actor, action: 'directory.toggleUser', target: row.dn, result: 'success', detail: { id: String(idOf(id)), enabled: !!enabled } });
         return ok({ id, enabled: !!enabled });
       });
     },
@@ -476,7 +533,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const row = await findForWrite(id, 'user');
         await ldap.unlock(writeDn(row));
-        write({ actor, action: 'directory.unlockUser', target: row.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.unlockUser', target: row.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, unlocked: true });
       });
     },
@@ -486,7 +543,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         const row = await findForWrite(id, 'user');
         const dest = ouDn && ouDn.dn ? ouDn.dn : ouDn;
         await ldap.move(writeDn(row), dest);
-        write({ actor, action: 'directory.moveUser', target: row.dn, result: 'success', detail: { id, ouDn: dest } });
+        write({ actor, action: 'directory.moveUser', target: row.dn, result: 'success', detail: { id: String(idOf(id)), ouDn: dest } });
         return ok({ id, dn: `${row.dn.split(',')[0]},${dest}` });
       });
     },
@@ -496,7 +553,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         if (!confirmed(confirmToken)) return confirmError();
         const row = await findForWrite(id, 'user');
         await ldap.del(writeDn(row), confirmToken);
-        write({ actor, action: 'directory.deleteUser', target: row.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.deleteUser', target: row.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, deleted: true });
       });
     },
@@ -515,13 +572,16 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       return call(async () => {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const name = c.name || c.cn || c.hostname;
-        const dn = `cn=${escapeFilter(name)},${c.ouDn || getBaseDN()}`;
-        await ldap.add(dn, {
+        const dn = `cn=${escapeDN(name)},${c.ouDn || getBaseDN()}`;
+        const suffix = domainSuffixOf(getBaseDN());
+        await ldap.add(dn, compactAttrs({
           objectClass: ['top', 'computer'], cn: name, name,
-          dNSHostName: c.dnsHostName || c.dnshostname || `${name}.example.com`,
+          // AD 计算机账号的登录名必须是 NAME$，缺失则无法入域
+          sAMAccountName: `${String(name).toUpperCase()}$`,
+          dNSHostName: c.dnsHostName || c.dnshostname || (suffix ? `${name}.${suffix}` : ''),
           operatingSystem: c.operatingSystem || c.os || '',
           userAccountControl: String(enabledUac(c.enabled !== false, true)),
-        });
+        }));
         const created = await ldap.findByField('computer', 'cn', name).catch(() => null);
         write({ actor, action: 'directory.createComputer', target: dn, result: 'success', detail: { name } });
         return ok({ id: (created && created.id) || c.id || dn, dn, name, enabled: c.enabled !== false });
@@ -551,7 +611,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         const row = await findForWrite(id, 'computer');
         const dest = ouDn && ouDn.dn ? ouDn.dn : ouDn;
         await ldap.move(writeDn(row), dest);
-        write({ actor, action: 'directory.moveComputer', target: row.dn, result: 'success', detail: { id, ouDn: dest } });
+        write({ actor, action: 'directory.moveComputer', target: row.dn, result: 'success', detail: { id: String(idOf(id)), ouDn: dest } });
         return ok({ id, dn: `${row.dn.split(',')[0]},${dest}` });
       });
     },
@@ -561,7 +621,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         if (!confirmed(confirmToken)) return confirmError();
         const row = await findForWrite(id, 'computer');
         await ldap.del(writeDn(row), confirmToken);
-        write({ actor, action: 'directory.deleteComputer', target: row.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.deleteComputer', target: row.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, deleted: true });
       });
     },
@@ -570,7 +630,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const row = await findForWrite(id, 'computer');
         await ldap.changeState(writeDn(row), !!enabled);
-        write({ actor, action: 'directory.toggleComputer', target: row.dn, result: 'success', detail: { id, enabled: !!enabled } });
+        write({ actor, action: 'directory.toggleComputer', target: row.dn, result: 'success', detail: { id: String(idOf(id)), enabled: !!enabled } });
         return ok({ id, enabled: !!enabled });
       });
     },
@@ -580,13 +640,15 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       return call(async () => {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const name = g.name || g.cn || g.sAMAccountName;
-        const dn = `cn=${escapeFilter(name)},${g.ouDn || getBaseDN()}`;
-        await ldap.add(dn, {
+        const dn = `cn=${escapeDN(name)},${g.ouDn || getBaseDN()}`;
+        await ldap.add(dn, compactAttrs({
           objectClass: ['top', 'group'], cn: name, name,
           sAMAccountName: g.samAccountName || g.sAMAccountName || name,
-          groupScope: g.scope || 'Global', description: g.description || '',
+          // groupScope 是 constructed attribute，写入会被 AD 拒绝，必须写 groupType
+          groupType: String(groupTypeOf(g.scope || g.groupScope)),
+          description: g.description || '',
           member: (g.members || []).map(m => m.dn || m),
-        });
+        }));
         const created = await ldap.findByField('group', 'cn', name).catch(() => null);
         write({ actor, action: 'directory.createGroup', target: dn, result: 'success', detail: { name } });
         return ok({ id: (created && created.id) || g.id || dn, dn, name });
@@ -596,9 +658,17 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       return call(async () => {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const row = await findForWrite(g, 'group');
-        const map = { name: 'cn', cn: 'cn', samAccountName: 'sAMAccountName', description: 'description', scope: 'groupScope' };
+        const map = { name: 'cn', cn: 'cn', samAccountName: 'sAMAccountName', description: 'description' };
+        // 作用域变更只能写 groupType（groupScope 为只读构造属性）
+        let patchDue;
+        if (g.scope || g.groupScope) patchDue = String(groupTypeOf(g.scope || g.groupScope));
         const patch = {};
-        for (const [k, v] of Object.entries(g)) if (map[k] && v !== undefined) patch[map[k]] = v;
+        for (const [k, v] of Object.entries(g)) {
+          if (!map[k] || v === undefined) continue;
+          if (typeof v === 'string' && v.trim() === '') continue;
+          patch[map[k]] = v;
+        }
+        if (typeof patchDue !== 'undefined') patch.groupType = patchDue;
         await ldap.modifyAttributes(writeDn(row), patch);
         write({ actor, action: 'directory.updateGroup', target: row.dn, result: 'success', detail: { id: g.id } });
         return ok({ id: g.id || row.dn, dn: row.dn, ...patch });
@@ -620,7 +690,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
             : (m.dn || (await findForWrite(m, 'user')).dn);
           await ldap.addGroupMember(writeDn(group), dn);
         }
-        write({ actor, action: 'directory.addGroupMembers', target: group.dn, result: 'success', detail: { id, members: list } });
+        write({ actor, action: 'directory.addGroupMembers', target: group.dn, result: 'success', detail: { id: String(idOf(id)), members: list } });
         return ok({ id, added: list.length });
       });
     },
@@ -634,7 +704,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
             : (m.dn || (await findForWrite(m, 'user')).dn);
           await ldap.removeGroupMember(writeDn(group), dn);
         }
-        write({ actor, action: 'directory.removeGroupMembers', target: group.dn, result: 'success', detail: { id, members: list } });
+        write({ actor, action: 'directory.removeGroupMembers', target: group.dn, result: 'success', detail: { id: String(idOf(id)), members: list } });
         return ok({ id, removed: list.length });
       });
     },
@@ -644,7 +714,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         if (!confirmed(confirmToken)) return confirmError();
         const row = await findForWrite(id, 'group');
         await ldap.del(writeDn(row), confirmToken);
-        write({ actor, action: 'directory.deleteGroup', target: row.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.deleteGroup', target: row.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, deleted: true });
       });
     },
@@ -672,7 +742,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
       return call(async () => {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const created = await ldap.renameOU(idOf(id), name);
-        write({ actor, action: 'directory.renameOU', target: created.dn, result: 'success', detail: { id, name } });
+        write({ actor, action: 'directory.renameOU', target: created.dn, result: 'success', detail: { id: String(idOf(id)), name } });
         return ok(created);
       });
     },
@@ -681,7 +751,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.OBJECT_WRITE);
         const parentId = parent && parent.id ? parent.id : parent;
         const moved = await ldap.moveOU(idOf(id), parentId);
-        write({ actor, action: 'directory.moveOU', target: moved.dn, result: 'success', detail: { id, parentId } });
+        write({ actor, action: 'directory.moveOU', target: moved.dn, result: 'success', detail: { id: String(idOf(id)), parentId } });
         return ok(moved);
       });
     },
@@ -690,7 +760,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.OBJECT_DELETE);
         if (!confirmed(confirmToken)) return confirmError();
         const ou = await ldap.deleteOU(idOf(id), confirmToken);
-        write({ actor, action: 'directory.deleteOU', target: ou.dn, result: 'success', detail: { id } });
+        write({ actor, action: 'directory.deleteOU', target: ou.dn, result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, deleted: true });
       });
     },
@@ -720,7 +790,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.GPO_WRITE);
         const g = await ldap.toggleGPO(idOf(id), !!enabled);
         const view = gpoView(g);
-        write({ actor, action: 'directory.toggleGPO', target: s(g.dn || id), result: 'success', detail: { id, enabled: view.enabled } });
+        write({ actor, action: 'directory.toggleGPO', target: String(g.dn || idOf(id) || ""), result: 'success', detail: { id: String(idOf(id)), enabled: view.enabled } });
         return ok({ id, enabled: view.enabled, flags: view.flags });
       });
     },
@@ -729,7 +799,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.GPO_WRITE);
         const ouId = ou && ou.id ? ou.id : ou;
         const g = await ldap.bindGPO(idOf(id), ouId);
-        write({ actor, action: 'directory.bindGPO', target: s(g.dn || id), result: 'success', detail: { id, ouId } });
+        write({ actor, action: 'directory.bindGPO', target: String(g.dn || idOf(id) || ""), result: 'success', detail: { id: String(idOf(id)), ouId: String(ouId || "") } });
         return ok({ id, ouId, linkedOUs: g.linkedOUs });
       });
     },
@@ -738,7 +808,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.GPO_WRITE);
         const ouId = ou && ou.id ? ou.id : ou;
         const g = await ldap.unbindGPO(idOf(id), ouId);
-        write({ actor, action: 'directory.unbindGPO', target: s(g.dn || id), result: 'success', detail: { id, ouId } });
+        write({ actor, action: 'directory.unbindGPO', target: String(g.dn || idOf(id) || ""), result: 'success', detail: { id: String(idOf(id)), ouId: String(ouId || "") } });
         return ok({ id, ouId, linkedOUs: g.linkedOUs });
       });
     },
@@ -757,7 +827,7 @@ export function createDirectoryService({ ldap, store, auditor, rbac } = {}) {
         guard(actor, ACTIONS.GPO_WRITE);
         if (!confirmed(confirmToken)) return confirmError();
         const deleted = await ldap.deleteGPO(idOf(id));
-        write({ actor, action: 'directory.deleteGPO', target: deleted.dn || String(id), result: 'success', detail: { id } });
+        write({ actor, action: 'directory.deleteGPO', target: deleted.dn || String(id), result: 'success', detail: { id: String(idOf(id)) } });
         return ok({ id, deleted: true });
       });
     },

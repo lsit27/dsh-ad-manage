@@ -459,6 +459,34 @@
     return h('div', { className: 'dm-empty' }, props.children);
   }
 
+  // ---------- ErrorBoundary ----------
+  // 任意页面渲染异常都不应把整个插件变成白屏：捕获后显示可恢复的错误面板。
+  function ErrorBoundary(props) {
+    React.Component.call(this, props);
+    this.state = { error: null };
+  }
+  ErrorBoundary.prototype = Object.create(React.Component.prototype);
+  ErrorBoundary.prototype.constructor = ErrorBoundary;
+  ErrorBoundary.getDerivedStateFromError = function (error) { return { error: error }; };
+  ErrorBoundary.prototype.componentDidCatch = function (error, info) {
+    if (global.console && global.console.error) {
+      global.console.error('[dsh-ad-manage] render error:', error, info && info.componentStack);
+    }
+  };
+  ErrorBoundary.prototype.render = function () {
+    if (this.state.error) {
+      var msg = this.state.error && this.state.error.message ? this.state.error.message : String(this.state.error);
+      return h('div', { className: 'dm-page' },
+        h('div', { className: 'dm-error-boundary', role: 'alert' },
+          h('h2', { className: 'dm-error-boundary__title' }, (this.props.title || 'Render error') + '：' + msg),
+          h('p', { className: 'dm-error-boundary__hint' }, this.props.hint || ''),
+          h(Button, { variant: 'primary', onClick: this.props.onReset }, this.props.resetLabel || 'Retry')
+        )
+      );
+    }
+    return this.props.children;
+  };
+
   var api = {
     cx: cx,
     fmt: fmt,
@@ -480,7 +508,8 @@
     Notice: Notice,
     Section: Section,
     Badge: Badge,
-    Empty: Empty
+    Empty: Empty,
+    ErrorBoundary: ErrorBoundary
   };
 
   if (!global.__DM_UI__) global.__DM_UI__ = {};

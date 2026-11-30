@@ -60,9 +60,9 @@ function mockMarket() {
       homepage: 'https://dsmarket.example.com/plugins/dsmarket-dsh-ad-manage'
     },
     versions: [
-      { version: '1.2.0', releasedAt: '2026-10-20T00:00:00Z', channel: 'gray', force: false, changelog: '新增 GPO 绑定与灰度渠道；优化分页性能。', compatibility: '>=1.0.0', breaking: false, size: 0 },
-      { version: '1.1.0', releasedAt: '2026-09-10T00:00:00Z', channel: 'stable', force: false, changelog: '新增计算机与 OU 管理、全局检索。', compatibility: '>=1.0.0', breaking: false, size: 0 },
-      { version: '1.0.0', releasedAt: '2026-08-01T00:00:00Z', channel: 'stable', force: false, changelog: '首个正式版：域配置、用户/组管理、审计日志、市场对接。', compatibility: '>=1.0.0', breaking: false, size: 0 }
+      { version: '1.2.0', releasedAt: '2026-12-15T00:00:00Z', channel: 'gray', force: false, changelog: '新增 GPO 绑定与灰度渠道；优化分页性能。', compatibility: '>=1.0.0', breaking: false, size: 0 },
+      { version: '1.1.0', releasedAt: '2026-11-30T00:00:00Z', channel: 'stable', force: false, changelog: '新增计算机与 OU 管理、全局检索。', compatibility: '>=1.0.0', breaking: false, size: 0 },
+      { version: '1.0.0', releasedAt: '2026-11-23T00:00:00Z', channel: 'stable', force: false, changelog: '首个正式版：域配置、用户/组管理、审计日志、市场对接。', compatibility: '>=1.0.0', breaking: false, size: 0 }
     ],
     licenses: {
       free: { mode: 'free', status: 'active', available: true, reason: '免费授权' },

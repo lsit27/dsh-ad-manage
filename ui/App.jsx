@@ -92,10 +92,11 @@
     }, []);
 
     function changeDomain(id) {
+      var prevDomain = activeDomain;
       setActiveDomain(id || null);
       if (!id) return;
       call('domain-manager.domainConfig.setActive', { id: id }).then(function (res) {
-        if (!(res && res.ok)) pushToast(t('common.error'), 'error');
+        if (!(res && res.ok)) { setActiveDomain(prevDomain); pushToast(t('common.error'), 'error'); }
       }).catch(function () { pushToast(t('common.error'), 'error'); });
     }
 
@@ -153,7 +154,13 @@
           }, t(n.labelKey));
         })
       ),
-      h('div', { className: 'dm-app__content', key: 'view-' + view }, renderView()),
+      h(C.ErrorBoundary || function (pp) { return pp.children; }, {
+        key: 'view-' + view,
+        title: t('app.renderError'),
+        hint: t('app.renderErrorHint'),
+        resetLabel: t('common.retry'),
+        onReset: function () { setView(view === 'connect' ? 'users' : 'connect'); }
+      }, h('div', { className: 'dm-app__content' }, renderView())),
       h(C.ToastStack, {
         items: toasts, closeLabel: t('toast.close'), onDismiss: dismissToast
       })
