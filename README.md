@@ -19,7 +19,7 @@ dsh plugin --profile <profile> add https://github.com/lsit27/dsh-ad-manage
 `dist/` 下附带预构建包与校验和：
 
 ```bash
-certutil -hashfile dsh-ad-manage-1.0.0.tgz SHA256
+certutil -hashfile dsh-ad-manage-1.1.0.tgz SHA256
 ```
 
 在 DSH 插件管理页选择「从本地导入安装包」，选中该 `.tgz`。

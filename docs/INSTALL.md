@@ -23,10 +23,10 @@
 
 ## 3. 方式二：离线安装包手动导入
 
-1. 从发布方获取离线包 `dist/dsh-ad-manage-1.0.0.tgz`（及同名 `.sha256` 校验文件）。
+1. 从发布方获取离线包 `dist/dsh-ad-manage-1.1.0.tgz`（及同名 `.sha256` 校验文件）。
 2. 校验完整性：
    ```bash
-   certutil -hashfile dsh-ad-manage-1.0.0.tgz SHA256
+   certutil -hashfile dsh-ad-manage-1.1.0.tgz SHA256
    # 与 .sha256 文件内容比对
    ```
 3. 在插件管理页选择「从本地导入安装包」，选择该 tgz 文件。
