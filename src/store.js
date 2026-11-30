@@ -198,20 +198,27 @@ export function createStore(options = {}) {
     ensure();
     if (!backupPath) return fail('STORE_RESTORE_ARG', '缺少备份路径');
     try {
+      // 只允许恢复 dataDir/backups 下的备份：任意绝对路径会允许用伪造备份
+      // 覆盖审计与配置，甚至用攻击者的 .key 覆盖插件密钥。
+      const backupsRoot = path.resolve(dataDir, 'backups');
       const dir = path.resolve(backupPath);
+      const inside = dir === backupsRoot || dir.startsWith(backupsRoot + path.sep);
+      if (!inside) return fail('INVALID_PATH', '备份路径越界：只允许恢复 .data/backups 下的备份');
       if (!fs.existsSync(dir)) return fail('STORE_RESTORE_NOT_FOUND', `备份不存在：${dir}`);
       const manifestFile = path.join(dir, 'manifest.json');
       const manifest = fs.existsSync(manifestFile) ? JSON.parse(fs.readFileSync(manifestFile, 'utf8')) : null;
       const names = manifest && Array.isArray(manifest.collections) ? manifest.collections : COLLECTIONS.map(n => `${n}.json`);
+      // 审计/操作记录不可因回滚被覆盖或抹除
+      const NEVER_RESTORE = new Set(['operations.json', 'audit.json']);
+      const restored = [];
       for (const fname of names) {
-        // 操作记录属于审计轨迹，回滚不应抹掉历史
-        if (path.basename(fname) === 'operations.json') continue;
-        const src = path.join(dir, path.basename(fname));
-        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dataDir, path.basename(fname)));
+        const base = path.basename(fname);
+        if (NEVER_RESTORE.has(base)) continue;
+        const src = path.join(dir, base);
+        if (fs.existsSync(src)) { fs.copyFileSync(src, path.join(dataDir, base)); restored.push(base); }
       }
-      const keyBackup = path.join(dir, '.key');
-      if (fs.existsSync(keyBackup) && crypto && crypto.keyPath) fs.copyFileSync(keyBackup, crypto.keyPath);
-      return ok({ restoredFrom: dir, files: names });
+      // 密钥绝不通过恢复覆盖（否则可用外部 .key 改写全部凭据的加密边界）
+      return ok({ restoredFrom: dir, files: restored, skipped: [...NEVER_RESTORE] });
     } catch (e) {
       return fail('STORE_RESTORE_FAILED', `恢复失败：${e.message}`);
     }
@@ -235,6 +242,17 @@ export function createStore(options = {}) {
     return ok(out);
   }
 
+  // 对外脱敏：绝不把明文口令回传前端（含 list 批量返回）。
+  const PASSWORD_UNCHANGED = '**UNCHANGED**';
+  function redactConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return cfg;
+    const out = { ...cfg };
+    out.hasBindPassword = !!(cfg.bindPassword || cfg.bindPasswordSealed);
+    delete out.bindPassword;
+    delete out.bindPasswordSealed;
+    return out;
+  }
+
   // ---- domainConfig.*（2.1 信封；list/get/save/reset/delete/setActive）----
   function domainList() {
     const r = read('configs', []);
@@ -249,6 +267,11 @@ export function createStore(options = {}) {
   }
   function domainSave(cfg) {
     if (!cfg || !cfg.id) return fail('DOMAIN_ID_REQUIRED', '域配置缺少 id');
+    // 前端拿不到明文口令；未改动时提交哨兵，沿用已存密文。
+    if (cfg.bindPassword === PASSWORD_UNCHANGED) {
+      const cur = domainGet(cfg.id);
+      cfg = { ...cfg, bindPassword: cur.ok ? (cur.data.bindPassword || '') : '' };
+    }
     const normalized = normalizeDomain(cfg);
     const r = domainList();
     if (!r.ok) return r;

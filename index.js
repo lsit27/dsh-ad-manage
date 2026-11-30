@@ -195,11 +195,10 @@ export function apply(ctx, config = {}) {
         return cached
       }
     }
-    // 实时查询并刷新缓存
+    // 实时查询：**不要**把当页/筛选结果写回全量缓存。
+    // 只取当前页 20 条写回会让缓存被永久污染（搜索一次后列表只剩几条）。
+    // 缓存只由 sync 的全量拉取维护；这里仅返回实时结果。
     const live = await directory[method](p)
-    if (live.ok && live.data && Array.isArray(live.data.items)) {
-      store.write(cacheKey, live.data.items)
-    }
     if (p.useLive && live.ok) triggerSync('manual-refresh')
     return live
   }
@@ -213,10 +212,14 @@ export function apply(ctx, config = {}) {
       const activeR = store.read('activeDomain', null)
       const activeId = activeR.ok ? activeR.data : null
       // 返回时附带 active 标记，供前端正确显示当前选中配置
-      const items = (r.data || []).map(c => ({ ...c, active: c.id === activeId }))
+      const items = (r.data || []).map(c => ({ ...redactConfig(c), active: c.id === activeId }))
       return ok(items)
     }),
-    'domainConfig.get': wrap(async (p) => { const e = guard('config.read', p); return e || store.domainConfig.get(p.id) }),
+    'domainConfig.get': wrap(async (p) => {
+      const e = guard('config.read', p); if (e) return e
+      const r = store.domainConfig.get(p.id)
+      return r.ok ? ok(redactConfig(r.data)) : r
+    }),
     'domainConfig.save': wrap(async (p) => {
       const e = guard('config.write', p); if (e) return e
       const incoming = p.config || p
@@ -229,9 +232,13 @@ export function apply(ctx, config = {}) {
       if (r.ok) auditor.record({ actor: p.actor && p.actor.name, target: cfg.id, action: 'config.save', detail: { name: cfg.name } })
       ldap = null; ldapPromise = null // 配置变更后下次调用重连
       if (r.ok) triggerSync('config-save')
-      return r
+      return r.ok ? ok(redactConfig(r.data)) : r
     }),
-    'domainConfig.reset': wrap(async (p) => { const e = guard('config.write', p); return e || store.domainConfig.reset(p.id) }),
+    'domainConfig.reset': wrap(async (p) => {
+      const e = guard('config.write', p); if (e) return e
+      const r = store.domainConfig.reset(p.id)
+      return r.ok ? ok(redactConfig(r.data)) : r
+    }),
     'domainConfig.delete': wrap(async (p) => {
       const e = guard('config.write', p); if (e) return e
       if (p.confirmToken !== 'CONFIRMED') return fail('CONFIRM_REQUIRED', '删除域配置需要二次确认')
@@ -283,14 +290,15 @@ export function apply(ctx, config = {}) {
     // ---- 域对象（列表） ----
     // 默认优先读本地缓存（由登录/连接/测试/定时同步更新），缓存为空时实时查询。
     // 传 useLive=true 可强制实时查询（并同步刷新缓存）。
-    'directory.listUsers': wrap((p) => listWithCache('users', p, 'listUsers')),
-    'directory.listComputers': wrap((p) => listWithCache('computers', p, 'listComputers')),
-    'directory.listGroups': wrap((p) => listWithCache('groups', p, 'listGroups')),
-    'directory.listOUs': wrap((p) => listWithCache('ous', p, 'listOUs')),
-    'directory.listGPOs': wrap((p) => listWithCache('gpos', p, 'listGPOs')),
-    'directory.listGroupMembers': wrap((p) => directory.listGroupMembers(p.id || p.dn, p.actor)),
-    'directory.listOUObjects': wrap((p) => directory.listOUObjects(p.id || p.dn || p.ouDn, p, p.actor)),
-    'directory.search': wrap((p) => directory.search(p, p.actor)),
+    // 列表读取同样要过 RBAC（此前漏加 guard，未授权即可拖取全量目录）。
+    'directory.listUsers': wrap((p) => { const e = guard('object.read', p); return e || listWithCache('users', p, 'listUsers') }),
+    'directory.listComputers': wrap((p) => { const e = guard('object.read', p); return e || listWithCache('computers', p, 'listComputers') }),
+    'directory.listGroups': wrap((p) => { const e = guard('object.read', p); return e || listWithCache('groups', p, 'listGroups') }),
+    'directory.listOUs': wrap((p) => { const e = guard('object.read', p); return e || listWithCache('ous', p, 'listOUs') }),
+    'directory.listGPOs': wrap((p) => { const e = guard('object.read', p); return e || listWithCache('gpos', p, 'listGPOs') }),
+    'directory.listGroupMembers': wrap((p) => { const e = guard('object.read', p); return e || directory.listGroupMembers(p.id || p.dn, p.actor) }),
+    'directory.listOUObjects': wrap((p) => { const e = guard('object.read', p); return e || directory.listOUObjects(p.id || p.dn || p.ouDn, p, p.actor) }),
+    'directory.search': wrap((p) => { const e = guard('object.read', p); return e || directory.search(p, p.actor) }),
 
     // ---- 域对象（写操作） ----
     // 把完整 params（含 dnRaw / sAMAccountName）传给服务，便于精确定位真实 AD 对象。
@@ -383,10 +391,17 @@ export function apply(ctx, config = {}) {
         const { fileURLToPath } = await import('node:url')
         const pathMod = await import('node:path')
         const root = pathMod.dirname(fileURLToPath(import.meta.url))
+        // 只允许读 skills/ 目录下的 .md/.json：仅校验字面量 ".." 不足以阻止
+        // 读取 root/.data/.key（插件密钥就在 root 下），必须做解析后的根目录约束。
+        const skillsRoot = pathMod.resolve(root, 'skills')
         const rel = String(p.path || '').replace(/^[/\\]+/, '')
-        // 防目录穿越
-        if (rel.includes('..')) return fail('INVALID_PATH', '非法路径')
-        const content = readFileSync(pathMod.join(root, rel), 'utf8')
+        if (!rel) return fail('INVALID_PATH', '缺少文件路径')
+        const abs = pathMod.resolve(skillsRoot, rel)
+        if (abs !== skillsRoot && !abs.startsWith(skillsRoot + pathMod.sep)) {
+          return fail('INVALID_PATH', '非法路径：只能读取技能目录内的文件')
+        }
+        if (!/\.(md|json)$/i.test(abs)) return fail('INVALID_PATH', '仅允许读取 .md / .json 技能文件')
+        const content = readFileSync(abs, 'utf8')
         return ok({ path: rel, content })
       } catch (err) {
         return fail('SKILL_READ_ERROR', err && err.message ? err.message : '读取技能失败')
@@ -397,10 +412,48 @@ export function apply(ctx, config = {}) {
     'rbac.can': wrap(async (p) => rbac.can(roleOf(p), p.action)),
   }
 
+  // 对外脱敏：HTTP 响应绝不携带明文绑定口令；内部 store/ensureLdap 仍使用明文。
+  function redactConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return cfg
+    const out = { ...cfg }
+    out.hasBindPassword = !!(cfg.bindPassword || cfg.bindPasswordSealed)
+    delete out.bindPassword
+    delete out.bindPasswordSealed
+    return out
+  }
+
   const PREFIX = NS + '.'
   // 前端 slot 未必提供 actor；为未携带 actor 的请求注入默认角色，
   // 避免 directory-service 内部 guard 将无 actor 的请求一律当作 viewer。
   const defaultActor = { role: defaultRole, name: 'ui-user' }
+
+  // 写操作成功后需要失效的缓存类型：否则列表在下次定时同步前一直显示旧数据。
+  const WRITE_CACHE_KINDS = {
+    'directory.createUser': ['users'], 'directory.updateUser': ['users'],
+    'directory.resetPassword': ['users'], 'directory.toggleUser': ['users'],
+    'directory.unlockUser': ['users'], 'directory.moveUser': ['users', 'ous'],
+    'directory.deleteUser': ['users'],
+    'directory.createComputer': ['computers'], 'directory.updateComputer': ['computers'],
+    'directory.moveComputer': ['computers', 'ous'], 'directory.deleteComputer': ['computers'],
+    'directory.toggleComputer': ['computers'],
+    'directory.createGroup': ['groups'], 'directory.updateGroup': ['groups'],
+    'directory.addGroupMembers': ['groups'], 'directory.removeGroupMembers': ['groups'],
+    'directory.deleteGroup': ['groups'],
+    'directory.createOU': ['ous'], 'directory.renameOU': ['ous'], 'directory.moveOU': ['ous'],
+    'directory.deleteOU': ['ous'],
+    'directory.createGPO': ['gpos'], 'directory.updateGPO': ['gpos'],
+    'directory.toggleGPO': ['gpos'], 'directory.bindGPO': ['gpos'],
+    'directory.unbindGPO': ['gpos'], 'directory.deleteGPO': ['gpos'],
+  }
+  function invalidateAfterWrite(commandKey, result) {
+    if (!result || !result.ok) return
+    const kinds = WRITE_CACHE_KINDS[commandKey]
+    if (!kinds) return
+    for (const kind of kinds) {
+      try { store.write(`cache_${kind}`, []) } catch (e) { /* 缓存失效失败不阻塞写操作 */ }
+    }
+  }
+
   const execute = async (command, params = {}) => {
     let key = String(command || '')
     if (key.startsWith(PREFIX)) key = key.slice(PREFIX.length)
@@ -411,7 +464,9 @@ export function apply(ctx, config = {}) {
     const enriched = (params && typeof params === 'object')
       ? { ...params, actor }
       : { actor }
-    return handler(enriched)
+    const result = await handler(enriched)
+    invalidateAfterWrite(key, result)
+    return result
   }
 
   // 注册同源 HTTP RPC route：Client 通过 fetch('/api/dm-rpc') 调用 Host 服务。
@@ -428,9 +483,35 @@ export function apply(ctx, config = {}) {
       path: '/api/dm-rpc',
       handler: async (req, res) => {
         if (req.method !== 'POST') return json(res, 405, { ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: '请使用 POST' } })
+        // 只接受 JSON：text/plain 表单不会被 CORS 预检拦截，是盲 CSRF 的常用载体。
+        const ctype = String(req.headers['content-type'] || '')
+        if (!/^application\/json\b/i.test(ctype)) {
+          return json(res, 415, { ok: false, error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type 必须为 application/json' } })
+        }
+        // 拒绝跨站请求：插件页面与 RPC 同源，跨站来源不应能驱动域操作。
+        const origin = String(req.headers.origin || '')
+        const fetchSite = String(req.headers['sec-fetch-site'] || '')
+        if (fetchSite === 'cross-site') {
+          return json(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: '拒绝跨站请求' } })
+        }
+        if (origin) {
+          let host = ''
+          try { host = new URL(origin).host } catch (e) { host = '' }
+          const reqHost = String(req.headers.host || '')
+          if (!host || (reqHost && host !== reqHost)) {
+            return json(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: '拒绝跨站来源' } })
+          }
+        }
         try {
+          // 请求体上限 1 MiB，避免单个请求把宿主进程内存打满。
+          const MAX_BODY = 1 << 20
           const chunks = []
-          for await (const chunk of req) chunks.push(chunk)
+          let total = 0
+          for await (const chunk of req) {
+            total += chunk.length
+            if (total > MAX_BODY) return json(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: '请求体超过 1 MiB' } })
+            chunks.push(chunk)
+          }
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
           const result = await execute(body.command, body.params || {})
           return json(res, 200, result)

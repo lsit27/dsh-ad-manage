@@ -107,6 +107,14 @@ function isDnWithin(dn, base) {
 }
 function parentDn(dn) { const i = String(dn || '').indexOf(','); return i < 0 ? '' : String(dn).slice(i + 1); }
 function rdnOf(dn) { const i = String(dn || '').indexOf(','); return i < 0 ? String(dn || '') : String(dn).slice(0, i); }
+// RFC 4514 DN 值转义（与 filter 转义不同：DN 还需处理 , + " \ < > ; = 与首尾空格/#）
+function escapeDN(v) {
+  return String(v == null ? '' : v)
+    .replace(/([\\,+"<>;#=])/g, '\\$1')
+    .replace(/^[ #]/, ch => '\\' + ch)
+    .replace(/[ ]$/, ch => '\\' + ch)
+    .replace(/\u0000/g, '\\00');
+}
 function escapeFilter(v) { return String(v).replace(/[\\*()\u0000]/g, ch => '\\' + ch.charCodeAt(0).toString(16).padStart(2, '0')); }
 function decodeFilterValue(raw) { return String(raw).replace(/\\([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))); }
 
@@ -614,31 +622,42 @@ class LdapjsLdapClient {
     const targetPage = Math.max(1, options.page || 1);
     const { PagedResultsControl } = this.ldapjs;
 
-    // 单次搜索：带分页控件请求；服务端支持则每页返回 pageSize 条并带 cookie。
+    // 单次搜索：ldapjs 3.x 的签名是 search(base, options, controls, callback)，
+    // controls 必须作为第 3 个参数传入；放进 options 会被静默忽略，
+    // 导致 AD 用 MaxPageSize(1000) 做 sizeLimit 而直接报错、且永远拿不到 cookie。
     const collect = cookie => new Promise((resolve, reject) => {
       const controls = [];
       if (PagedResultsControl) {
         controls.push(new PagedResultsControl({ value: { size: pageSize, cookie: cookie || Buffer.alloc(0) } }));
       }
       const timer = setTimeout(() => reject(ldapError('TIMEOUT')), this.cfg.timeout);
-      this.client.search(base || this.cfg.baseDN, {
-        scope: options.scope || 'sub', filter: options.filter || '(objectClass=*)',
-        attributes: options.attributes || DEFAULT_ATTRIBUTES, controls,
-      }, (err, res) => {
+      const onSearch = (err, res) => {
         if (err) { clearTimeout(timer); return reject(mapLdapError(err)); }
         const items = [];
         let cookieOut = null;
+        // ldapjs 3.x 把响应控件解析成 Control 实例，cookie 在 ctrl.value.cookie；
+        // 旧版本在 ctrl.controlValue.cookie，两者都读以兼容。
         const readCookie = result => {
-          const ctrl = (result.controls || []).find(c => String(c.type).includes(PAGED_RESULT_OID));
-          if (ctrl && ctrl.controlValue && ctrl.controlValue.cookie) {
-            cookieOut = Buffer.isBuffer(ctrl.controlValue.cookie) ? ctrl.controlValue.cookie : Buffer.from(String(ctrl.controlValue.cookie));
-          }
+          const list = (result && result.controls) || [];
+          const ctrl = list.find(c => String(c.type || '').includes(PAGED_RESULT_OID));
+          if (!ctrl) return;
+          const v = (ctrl.value && ctrl.value.cookie) || (ctrl.controlValue && ctrl.controlValue.cookie);
+          if (v && v.length) cookieOut = Buffer.isBuffer(v) ? v : Buffer.from(String(v));
+          else cookieOut = null;
         };
         res.on('searchEntry', entry => items.push(serializeEntry(entry)));
         res.on('page', (result) => readCookie(result));
         res.on('error', e => { clearTimeout(timer); reject(mapLdapError(e)); });
         res.on('end', result => { clearTimeout(timer); readCookie(result); resolve({ items, cookie: cookieOut }); });
-      });
+      };
+      if (controls.length) this.client.search(base || this.cfg.baseDN, {
+        scope: options.scope || 'sub', filter: options.filter || '(objectClass=*)',
+        attributes: options.attributes || DEFAULT_ATTRIBUTES,
+      }, controls, onSearch);
+      else this.client.search(base || this.cfg.baseDN, {
+        scope: options.scope || 'sub', filter: options.filter || '(objectClass=*)',
+        attributes: options.attributes || DEFAULT_ATTRIBUTES,
+      }, onSearch);
     });
 
     // 先取第一页；若服务端返回了非空 cookie，说明真正支持服务端分页，按需翻页。
@@ -697,13 +716,46 @@ class LdapjsLdapClient {
     })));
   }
   async del(dn) { return this._promiseCall('del', dn); }
-  async rename(dn, newRdn) { return this._promiseCall('rename', dn, newRdn); }
-  async move(dn, newParent) { return this._promiseCall('modifyDN', dn, rdnOf(dn), newParent, true); }
-  async modifyPassword(dn, newPassword) { return this.modifyAttributes(dn, { userPassword: newPassword, pwdLastSet: '0' }); }
+  // ldapjs 3.x 只有 modifyDN，没有 rename 别名；只传新 RDN 即原地改名。
+  async rename(dn, newRdn) { return this._promiseCall('modifyDN', dn, String(newRdn)); }
+  // ldapjs 的 modifyDN 只接受两个业务参数：原 DN 与「新 RDN,新父 DN」，不能把父 DN 当 controls 传。
+  async move(dn, newParent) { return this._promiseCall('modifyDN', dn, `${rdnOf(dn)},${String(newParent || '')}`); }
+  async modifyPassword(dn, newPassword) {
+    // AD 不接受通过 LDAP 写 userPassword：必须用 unicodePwd（UTF-16LE、双引号包裹），
+    // 且连接必须是 LDAPS/StartTLS。非 AD 目录（OpenLDAP 等）仍用 userPassword。
+    const isAd = String(this.cfg.vendor || '').toLowerCase() === 'ad'
+      || /^dc=/i.test(String(this.cfg.baseDN || '')) && this.cfg.adHint === true
+    if (isAd) {
+      const quoted = `"${newPassword}"`
+      await this.modifyAttributes(dn, { unicodePwd: Buffer.from(quoted, 'utf16le') })
+      return { dn, changed: true }
+    }
+    try {
+      await this.modifyAttributes(dn, { unicodePwd: Buffer.from(`"${newPassword}"`, 'utf16le') })
+      return { dn, changed: true }
+    } catch (e) {
+      // 回退到通用属性（OpenLDAP / 389DS 等）
+      await this.modifyAttributes(dn, { userPassword: newPassword })
+      return { dn, changed: true }
+    }
+  }
   async changeState(dn, enabled) {
     const entry = await this.searchOne(dn, { attributes: ['userAccountControl'] });
-    const uac = Number(first(attributesValue(entry, 'userAccountControl')) || 0);
-    return this.modifyAttributes(dn, { userAccountControl: String(enabled ? (uac & ~2) : (uac | 2)) });
+    const raw = first(attributesValue(entry, 'userAccountControl'));
+    // 读不到 UAC 时不能按 0 继续算：0/2 都不是合法账号组合，会破坏账号类型位。
+    if (raw === undefined || raw === null || raw === '') {
+      throw ldapError('INSUFFICIENT_ACCESS', '无法读取 userAccountControl，已取消本次状态变更');
+    }
+    const uac = Number(raw);
+    const next = enabled ? (uac & ~2) : (uac | 2);
+    await this.modifyAttributes(dn, { userAccountControl: String(next) });
+    // 回读校验：只翻转禁用位，其余位（如 DONT_EXPIRE_PASSWORD 0x10000）必须保持
+    const check = await this.searchOne(dn, { attributes: ['userAccountControl'] });
+    const actual = Number(first(attributesValue(check, 'userAccountControl')) || 0);
+    if (((actual & 2) === 0) !== !!enabled) {
+      throw ldapError('UNKNOWN', '账号状态写入后未生效（AD 未接受本次变更）');
+    }
+    return { dn, enabled, userAccountControl: String(actual) };
   }
   async unlock(dn) { return this.modifyAttributes(dn, { lockoutTime: '0' }); }
   async addGroupMember(g, m) { return this.modify(g, [{ operation: 'add', modification: this._attr('member', [m]) }]); }
@@ -724,11 +776,11 @@ class LdapjsLdapClient {
     }
   }
   async createOU(name, parentId) {
-    const dn = `ou=${escapeFilter(name)},${parentId || this.cfg.baseDN}`;
+    const dn = `ou=${escapeDN(name)},${parentId || this.cfg.baseDN}`;
     await this.add(dn, { objectClass: ['top', 'organizationalUnit'], ou: name });
     return { id: dn, name, dn, parentId: parentId || this.cfg.baseDN };
   }
-  async renameOU(id, name) { return this.rename(id, `ou=${escapeFilter(name)}`); }
+  async renameOU(id, name) { return this.rename(id, `ou=${escapeDN(name)}`); }
   async moveOU(id, parent) { return this.move(id, parent); }
   async deleteOU(id) {
     const rows = await this.search(id, { scope: 'one', attributes: ['cn', 'ou'] });
@@ -744,7 +796,7 @@ class LdapjsLdapClient {
     let lastErr = null;
     for (const base of candidates) {
       try {
-        rows = await this.search(base, { filter: '(objectClass=groupPolicyContainer)', attributes: ['cn', 'displayName', 'flags', 'gPCFileSysPath', 'whenCreated'] });
+        rows = await this.search(base, { filter: '(objectClass=groupPolicyContainer)', attributes: ['cn', 'displayName', 'description', 'flags', 'gPCFileSysPath', 'versionNumber', 'whenCreated', 'whenChanged'] });
         break;
       } catch (err) {
         lastErr = err;
@@ -768,10 +820,12 @@ class LdapjsLdapClient {
           if (!m) continue;
           const gpoDn = m[1];
           if (!linkMap[gpoDn.toLowerCase()]) linkMap[gpoDn.toLowerCase()] = [];
+          const opt = Number(m[2]);
           linkMap[gpoDn.toLowerCase()].push({
             ou: ou.dn,
-            enforced: m[2] === '0',
-            inheritanceBlocked: m[2] === '2',
+            enforced: (opt & 2) === 2,      // bit1 = enforced (No Override)
+            linkDisabled: (opt & 1) === 1,  // bit0 = 链接已禁用
+            inheritanceBlocked: (Number(ou.gPOptions & 1) === 1), // 容器 gPOptions bit0
           });
         }
       }
@@ -799,13 +853,15 @@ class LdapjsLdapClient {
     const cur = Number((rows[0] && (rows[0].flags || attributesValue(rows[0], 'flags'))) || 0);
     const arr = Array.isArray(rows[0] && rows[0].flags) ? rows[0].flags : (rows[0] && attributesValue(rows[0], 'flags'));
     const current = Number((Array.isArray(arr) ? arr[0] : arr) || cur || 0);
-    const next = enabled ? (current & ~1) : (current | 1);
+    // flags: bit0=用户配置禁用, bit1=计算机配置禁用, 3=全部禁用。
+    // 只改 bit0 会留下计算机侧策略继续生效，必须同时清/置两位。
+    const next = enabled ? (current & ~3) : (current | 3);
     await this.modifyAttributes(id, { flags: String(next) });
     // 回读验证：确认 AD 中的实际状态与目标一致，不一致则报错（避免"提示成功但没生效"）
     const check = await this.search(id, { scope: 'base', attributes: ['flags'] });
     const arr2 = Array.isArray(check[0] && check[0].flags) ? check[0].flags : (check[0] && attributesValue(check[0], 'flags'));
     const actual = Number((Array.isArray(arr2) ? arr2[0] : arr2) || 0);
-    const disabled = (actual & 1) === 1;
+    const disabled = (actual & 3) === 3;
     if (disabled === enabled) {
       throw ldapError('UNKNOWN', `GPO 状态写入后未生效（期望${enabled ? '启用' : '禁用'}，实际仍${disabled ? '禁用' : '启用'}）`);
     }
@@ -874,7 +930,9 @@ class LdapjsLdapClient {
       try {
         let rows;
         try {
-          rows = await this.search(this.cfg.baseDN, {
+          // 定位对象必须从域根搜索：baseDN 可能配置成某个 OU，
+          // 此时搜索该 OU 之外的对象会"成功但 0 条"，回退逻辑不会触发。
+          rows = await this.search(rootDnOf(this.cfg.baseDN) || this.cfg.baseDN, {
             filter: `(&(objectClass=${oc})(${escapeFilter(attr)}=${escapeFilter(v)}))`,
             attributes: DEFAULT_ATTRIBUTES,
           });
@@ -957,9 +1015,38 @@ function serializeEntry(entry) {
   return out;
 }
 
+// ldapjs 3.x 的 err.code 是数值 resultCode（不是字符串）。先按数值映射，
+// 否则 49/50/19/20/66/68 全部会落到 UNKNOWN，运维无法定位。
+const RESULT_CODE_MAP = {
+  2: 'PROTOCOL', 3: 'TIMEOUT', 4: 'SIZE_LIMIT', 11: 'ADMIN_LIMIT',
+  16: 'NO_SUCH_ATTRIBUTE', 19: 'PASSWORD_POLICY', 20: 'VALUE_EXISTS',
+  21: 'INVALID_SYNTAX', 32: 'NO_SUCH_OBJECT', 34: 'INVALID_DN',
+  49: 'BIND_FAILED', 50: 'INSUFFICIENT_ACCESS', 53: 'UNWILLING',
+  65: 'OBJECT_CLASS_VIOLATION', 66: 'NOT_ALLOWED_ON_NONLEAF',
+  67: 'NOT_ALLOWED_ON_RDN', 68: 'ENTRY_IN_USE',
+};
+const RC_MESSAGES = {
+  SIZE_LIMIT: '超出服务器端条目数量限制，请缩小范围或提高分页大小。',
+  INSUFFICIENT_ACCESS: '权限不足：绑定账号没有执行该操作的权限。',
+  NO_SUCH_ATTRIBUTE: '该属性或属性值不存在。',
+  VALUE_EXISTS: '该值已存在（例如重复的组成员或重复链接）。',
+  INVALID_SYNTAX: '属性值格式不被 AD 接受（检查 DN、空值与特殊字符）。',
+  INVALID_DN: 'DN 语法错误（名称中含有未转义的 , + " < > ; 等字符）。',
+  NOT_ALLOWED_ON_NONLEAF: '该容器下仍有对象，AD 不允许删除非叶子节点。',
+  UNWILLING: 'AD 拒绝执行该操作（属性只读或由系统维护）。',
+  OBJECT_CLASS_VIOLATION: '对象类型不允许该属性。',
+  ENTRY_IN_USE: '对象仍被引用（例如 GPO 仍链接到 OU）。',
+  ADMIN_LIMIT: '超出管理员数量限制。',
+  TIMEOUT: 'LDAP 请求超时，请检查域控可达性。',
+};
 export function mapLdapError(err) {
   if (!err) return ldapError('UNKNOWN');
   if (err instanceof LdapError) return err;
+  const rc = Number(err.code);
+  if (Number.isInteger(rc) && RESULT_CODE_MAP[rc]) {
+    const code = RESULT_CODE_MAP[rc];
+    return ldapError(code, RC_MESSAGES[code] || err.message, err);
+  }
   const code = err.code || err.errno || err.name || '';
   const msg = String(err.message || '');
   const c = String(code).toLowerCase();

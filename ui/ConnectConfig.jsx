@@ -52,6 +52,10 @@
     var listState = useState([]);
     var domains = listState[0];
     var setDomains = listState[1];
+    // 口令不回显：只有用户实际输入才算改动，否则保存时提交哨兵沿用旧口令
+    var pwdTouchState = useState(false);
+    var passwordTouched = pwdTouchState[0];
+    var setPasswordTouched = pwdTouchState[1];
     var activeState = useState(null);
     var activeId = activeState[0];
     var setActiveId = activeState[1];
@@ -144,6 +148,8 @@
       var payload = Object.assign({}, form, {
         port: Number(form.port), timeout: Number(form.timeout), pageSize: Number(form.pageSize)
       });
+      // 后端不再回传明文口令：未改动则提交哨兵，让服务端沿用已存密文。
+      if (!passwordTouched && form.id) payload.bindPassword = '**UNCHANGED**';
       setTesting(true);
       call('domain-manager.domainConfig.test', payload).then(function (res) {
         setTesting(false);
@@ -280,7 +286,7 @@
         min: opts.min,
         max: opts.max,
         disabled: loading,
-        onChange: function (v) { onField(key, v); }
+        onChange: function (v) { onField(key, v); if (opts.onChange) opts.onChange(v); }
       }));
     }
 
@@ -336,7 +342,12 @@
           ),
           field('bindDN', 'connect.bindDN', { required: true, placeholder: t('connect.bindDNPlaceholder') }),
           field('bindPassword', 'connect.bindPassword', {
-            type: 'password', hint: t('connect.passwordHint')
+            type: 'password',
+            hint: form.hasBindPassword && !passwordTouched
+              ? t('connect.passwordStored')
+              : t('connect.passwordHint'),
+            placeholder: form.hasBindPassword && !passwordTouched ? t('connect.passwordStoredPlaceholder') : '',
+            onChange: function (v) { setPasswordTouched(true); onField('bindPassword', v); }
           }),
           field('baseDN', 'connect.baseDN', { required: true, placeholder: t('connect.baseDNPlaceholder') }),
           field('timeout', 'connect.timeout', { required: true, type: 'number', min: 1 }),
